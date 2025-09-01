@@ -568,6 +568,11 @@ def gather_results(opts: Dict[str, Any], search_terms: List[str]):
     # Filesystem fallback when index is cold: if no WDS rows but --path was
     # passed, scan the filesystem for filenames containing the terms.
     # ---------------------------------------------------------------------
+    if opts.get("debug_sql"):
+        sys.stderr.write(
+            f"[DEBUG] Windows Search returned {len(rows)} rows, match_path={bool(opts.get('match_path'))}\n"
+        )
+
     if not rows and opts.get("paths"):
         term_list = [t.strip("\"'") for t in (search_terms or []) if t and t.strip()]
         case_sensitive = bool(opts.get("case"))
@@ -578,11 +583,35 @@ def gather_results(opts: Dict[str, Any], search_terms: List[str]):
         def _match_name_or_path(name: str, fullp: str) -> bool:
             if not term_list:
                 return True
-            hay = fullp if match_path else name
-            hay_cmp = hay if case_sensitive else hay.lower()
-            return all(
-                (t if case_sensitive else t.lower()) in hay_cmp for t in term_list
+
+            if match_path:
+                # -match-path: search in the full path
+                search_target = fullp
+                if opts.get("debug_sql"):
+                    sys.stderr.write(
+                        f"[DEBUG] match_path=True, searching in full path: '{fullp}'\n"
+                    )
+            else:
+                # Basic search: search only in the filename
+                search_target = name
+                if opts.get("debug_sql"):
+                    sys.stderr.write(
+                        f"[DEBUG] match_path=False, searching in filename only: '{name}'\n"
+                    )
+
+            search_target_cmp = (
+                search_target if case_sensitive else search_target.lower()
             )
+
+            result = all(
+                (term if case_sensitive else term.lower()) in search_target_cmp
+                for term in term_list
+            )
+
+            if opts.get("debug_sql"):
+                sys.stderr.write(f"[DEBUG] Match result for '{name}': {result}\n")
+
+            return result
 
         for scope in opts["paths"]:
             if not scope or not os.path.exists(scope):

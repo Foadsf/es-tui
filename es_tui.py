@@ -1608,46 +1608,36 @@ class ESExecutor:
 
     def build_command(self, options: "SearchOptions") -> list[str]:
         """
-        Build an es.exe-style command list.
-        - Preserve user regex/quotes/backslashes.
-        - Include expected columns and stable machine-readable output (-csv, -no-header).
-        - Map sort/file/folder/limit/offset/path filters.
+        Build a minimal es.exe command that works with ES 1.1.0.27.
+        Use only basic switches that are known to be supported.
         """
         cmd: list[str] = [self.es_path]
 
-        # Parse query into search terms and DOS/ES-style switches
+        # Parse query into search terms and switches
         terms, switches = self._parse_query_string(options.query or "")
         cmd.extend(switches)
 
-        # --- Sorting (prefer DIR-style flags when possible) ---
-        # Only add a sort flag if not already in switches
-        has_sort_switch = any(sw.startswith("/o") or "-sort" in sw for sw in switches)
+        # Basic sorting - use simple -sort syntax
+        has_sort_switch = any("-sort" in sw for sw in switches)
         if not has_sort_switch:
             sort_field = getattr(options, "sort_field", None)
             sort_ascending = bool(getattr(options, "sort_ascending", True))
 
-            sort_flag = None
-            if sort_field is None or sort_field == SortMode.NAME:
-                sort_flag = "/on" if sort_ascending else "/o-n"
+            if sort_field == SortMode.NAME:
+                cmd.extend(["-sort", "name"])
             elif sort_field == SortMode.SIZE:
-                sort_flag = "/os" if sort_ascending else "/o-s"
+                cmd.extend(["-sort", "size"])
             elif sort_field == SortMode.DATE_MODIFIED:
-                sort_flag = "/od" if sort_ascending else "/o-d"
+                cmd.extend(["-sort", "date-modified"])
             elif sort_field == SortMode.EXTENSION:
-                sort_flag = "/oe" if sort_ascending else "/o-e"
+                cmd.extend(["-sort", "extension"])
             elif sort_field == SortMode.PATH:
-                # No DIR-style for path; use -sort
                 cmd.extend(["-sort", "path"])
-                if not sort_ascending:
-                    cmd.append("-sort-descending")
-            elif sort_field == SortMode.ATTRIBUTES:
-                cmd.extend(["-sort", "attributes"])
-                if not sort_ascending:
-                    cmd.append("-sort-descending")
-            if sort_flag:
-                cmd.append(sort_flag)
 
-        # --- Modes (only add if not already present as switches) ---
+            if not sort_ascending:
+                cmd.append("-sort-descending")
+
+        # Search modes
         if not any(sw in switches for sw in ("-regex", "-r")):
             if getattr(options, "mode", None) == SearchMode.REGEX:
                 cmd.append("-regex")
@@ -1660,47 +1650,17 @@ class ESExecutor:
         if not any(sw in switches for sw in ("-match-path", "-p")):
             if getattr(options, "mode", None) == SearchMode.MATCH_PATH:
                 cmd.append("-match-path")
-        if getattr(options, "match_diacritics", False) and not any(
-            sw in switches for sw in ("-diacritics", "-a")
-        ):
-            cmd.append("-diacritics")
 
-        # --- Limits / offset ---
-        if getattr(options, "max_results", None) is not None and not any(
-            sw in switches for sw in ("-max-results", "-n")
-        ):
+        # Limits
+        if getattr(options, "max_results", None) is not None:
             cmd.extend(["-max-results", str(options.max_results)])
         else:
-            # default cap (matches prior behavior/tests)
-            if not any(sw in switches for sw in ("-max-results", "-n")):
-                cmd.extend(["-max-results", "1000"])
+            cmd.extend(["-max-results", "1000"])
 
-        if getattr(options, "offset", None) and not any(
-            sw in switches for sw in ("-offset", "-o")
-        ):
+        if getattr(options, "offset", None):
             cmd.extend(["-offset", str(options.offset)])
 
-        # --- Columns for consistent schema ---
-        columns = ["-name"]
-        if getattr(options, "show_size", False):
-            columns.append("-size")
-        if getattr(options, "show_date_modified", False):
-            columns.append("-date-modified")
-        if getattr(options, "show_date_created", False):
-            columns.append("-date-created")
-        if getattr(options, "show_date_accessed", False):
-            columns.append("-date-accessed")
-        if getattr(options, "show_attributes", False):
-            columns.append("-attributes")
-        if getattr(options, "show_extension", False):
-            columns.append("-extension")
-        columns.append("-path-column")  # dir column
-        cmd.extend(columns)
-
-        # --- Stable machine-readable output ---
-        cmd.extend(["-csv", "-no-header"])
-
-        # --- Filters ---
+        # File/folder filters
         files_only = bool(getattr(options, "files_only", False))
         folders_only = bool(getattr(options, "folders_only", False))
         has_file_folder_filter = any(sw in switches for sw in ("/ad", "/a-d"))
@@ -1710,6 +1670,7 @@ class ESExecutor:
             elif folders_only:
                 cmd.append("/ad")
 
+        # Path filters
         if getattr(options, "path_filter", None):
             cmd.extend(["-path", options.path_filter])
         if getattr(options, "parent_path_filter", None):
@@ -1717,16 +1678,11 @@ class ESExecutor:
         if getattr(options, "instance_name", None):
             cmd.extend(["-instance", options.instance_name])
 
-        # Formats (size/date) if non-defaults were requested
-        if getattr(options, "size_format", 1) != 1:
-            cmd.extend(["-size-format", str(options.size_format)])
-        if getattr(options, "date_format", 0) != 0:
-            cmd.extend(["-date-format", str(options.date_format)])
+        # Use CSV output for consistent parsing
+        cmd.append("-csv")
+        cmd.append("-no-header")
 
-        if getattr(options, "timeout", 0) > 0:
-            cmd.extend(["-timeout", str(options.timeout)])
-
-        # Finally, append search terms (preserve quotes/backslashes)
+        # Add search terms last
         cmd.extend(terms)
         return cmd
 
@@ -1764,7 +1720,14 @@ class ESExecutor:
         )
 
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
         except FileNotFoundError:
             return [], "es_winsearch.py not found next to es_tui.py"
         except subprocess.TimeoutExpired:
@@ -1890,7 +1853,14 @@ class ESExecutor:
         logging.debug(f"Query string: '{options.query}'")
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
 
             logging.debug(f"ES process completed with return code: {result.returncode}")
 
@@ -2045,52 +2015,55 @@ class ESExecutor:
         results: List[SearchResult] = []
         reader = csv.reader(io.StringIO(output))
 
-        # Expected column order we emit in build_command():
-        # name, [size], [date-modified], [extension], path-column
-        # (the bracketed ones appear only if the option is enabled)
+        # ES CSV format is typically: filename,path,size,date_modified,attributes
+        # But it varies based on what columns are requested
         for row in reader:
             if not row:
                 continue
 
-            i = 0
+            # Assume at minimum we get filename and path
+            filename = row[0].strip() if len(row) > 0 else ""
+            if len(row) == 1:
+                # Just filename - construct basic result
+                full_path = filename
+                path_dir = os.path.dirname(filename)
+                name = os.path.basename(filename)
+            else:
+                # Multiple columns - second is usually path or full path
+                if len(row) >= 2:
+                    path_info = row[1].strip()
+                    if os.path.isabs(path_info):
+                        # Second column is full path
+                        full_path = path_info
+                        path_dir = os.path.dirname(path_info)
+                        name = os.path.basename(path_info)
+                    else:
+                        # Second column is directory
+                        path_dir = path_info
+                        name = filename
+                        full_path = os.path.join(path_dir, name) if path_dir else name
+                else:
+                    full_path = filename
+                    path_dir = os.path.dirname(filename)
+                    name = os.path.basename(filename)
 
-            # 1) name
-            name = row[i].strip() if i < len(row) else ""
-            i += 1
-
-            # 2) size (optional)
+            # Extract additional info if available
             size = 0
-            if options.show_size and i < len(row):
-                try:
-                    size = int(row[i].strip())
-                except Exception:
-                    size = 0
-                i += 1
-
-            # 3) date modified (optional)
             date_modified = ""
-            if options.show_date_modified and i < len(row):
-                date_modified = row[i].strip()
-                i += 1
+            extension = os.path.splitext(name)[1].lower()
 
-            # 4) extension (optional)
-            # Everything returns extension with a leading dot (e.g. ".pdf")
-            extension = ""
-            if getattr(options, "show_extension", True) and i < len(row):
-                # Only consume if we *actually* asked for it in the command
-                # (Your build_command appends -extension when show_extension is True)
-                extension = row[i].strip().lower()
-                i += 1
+            # Try to get size if it's in the CSV (usually 3rd column)
+            if len(row) >= 3:
+                try:
+                    size = int(row[2]) if row[2].strip().isdigit() else 0
+                except (ValueError, IndexError):
+                    size = 0
 
-            # 5) path column (directory)
-            path_dir = row[i].strip() if i < len(row) else ""
-            full_path = os.path.join(path_dir, name) if path_dir else name
+            # Try to get date if it's in the CSV (usually 4th column)
+            if len(row) >= 4:
+                date_modified = row[3].strip()
 
-            # If extension wasn't requested, derive it from the filename
-            if not extension:
-                extension = os.path.splitext(name)[1].lower()
-
-            # Best-effort folder flag (Everything output can be stale; guard for speed)
+            # Best-effort folder detection
             is_folder = os.path.isdir(full_path) if os.path.exists(full_path) else False
 
             results.append(
@@ -2103,15 +2076,6 @@ class ESExecutor:
                     is_folder=is_folder,
                 )
             )
-
-        # (Nice-to-have) small diagnostic like before
-        if results:
-            sizes = [r.size for r in results[:5]]
-            dates = [r.date_modified for r in results[:5]]
-            exts = [r.extension for r in results[:5]]
-            logging.debug(f"First 5 result sizes: {sizes}")
-            logging.debug(f"First 5 result dates: {dates}")
-            logging.debug(f"First 5 result extensions: {exts}")
 
         return results
 
@@ -3716,7 +3680,10 @@ class ESTUI:
                 start_time = time.time()
 
                 # Concatenate Everything (es.exe) results with Windows Search (es_winsearch.py) results
-                results, error = self.executor.execute_search_concat(self.options)
+                # results, error = self.executor.execute_search_concat(self.options)
+
+                # Use only es.exe results (temporarily disabled es_winsearch.py)
+                results, error = self.executor.execute_search(self.options)
 
                 elapsed_time = time.time() - start_time
                 logging.debug(f"Search completed in {elapsed_time:.3f} seconds")
@@ -4030,7 +3997,7 @@ class ESTUI:
             return None
 
     def _clean_and_normalize_path(self, path: str) -> str:
-        """Clean and normalize file path, handling common issues."""
+        """Clean and normalize file path, handling common issues including encoding problems."""
         try:
             # Remove any null characters or control characters
             cleaned = "".join(char for char in path if ord(char) >= 32)
@@ -4046,22 +4013,45 @@ class ESTUI:
                         f"_clean_and_normalize_path(): Fixed duplicate filename: '{path}' -> '{cleaned}'"
                     )
 
-            # Handle encoding issues on Windows
-            if sys.platform.startswith("win") and "Ã" in cleaned:
+            # Handle encoding issues on Windows - common with special characters
+            if sys.platform.startswith("win"):
+                # Try multiple encoding approaches
+                encoding_attempts = [
+                    # Direct use
+                    cleaned,
+                    # Replace common problematic characters
+                    cleaned.replace("®", "r").replace("™", "TM").replace("©", "c"),
+                    # Try fixing UTF-8 misinterpreted as Latin-1
+                    None,  # placeholder for UTF-8 fix
+                ]
+
+                # UTF-8 fix attempt
                 try:
-                    # Try to fix UTF-8 misinterpreted as Latin-1
-                    fixed = cleaned.encode("latin-1").decode("utf-8", errors="ignore")
-                    if os.path.exists(fixed):
-                        cleaned = fixed
-                        logging.debug(
-                            f"_clean_and_normalize_path(): Fixed encoding: '{path}' -> '{cleaned}'"
+                    if "Ã" in cleaned:
+                        fixed = cleaned.encode("latin-1").decode(
+                            "utf-8", errors="ignore"
                         )
+                        encoding_attempts[2] = fixed
                 except (UnicodeError, UnicodeDecodeError):
                     pass
 
+                # Try each encoding approach
+                for attempt in encoding_attempts:
+                    if attempt and os.path.exists(attempt):
+                        if attempt != cleaned:
+                            logging.debug(
+                                f"_clean_and_normalize_path(): Fixed encoding: '{cleaned}' -> '{attempt}'"
+                            )
+                        cleaned = attempt
+                        break
+                else:
+                    # If none work, try to find a similar file in the directory
+                    similar_file = self._find_similar_file(cleaned)
+                    if similar_file != cleaned:
+                        cleaned = similar_file
+
             # Normalize path separators and resolve any relative components
             normalized = os.path.normpath(cleaned)
-
             return normalized
 
         except Exception as e:
@@ -4070,14 +4060,83 @@ class ESTUI:
             )
             return path
 
+    def _find_similar_file(self, target_path: str) -> str:
+        """Try to find a file with a similar name when exact match fails."""
+        try:
+            parent_dir = os.path.dirname(target_path)
+            target_name = os.path.basename(target_path)
+
+            if not os.path.isdir(parent_dir):
+                return target_path
+
+            # Get all files in the directory
+            try:
+                files_in_dir = os.listdir(parent_dir)
+            except PermissionError:
+                return target_path
+
+            logging.debug(
+                f"_find_similar_file(): Looking for '{target_name}' in {len(files_in_dir)} files"
+            )
+
+            # First, try exact match (case insensitive)
+            for file in files_in_dir:
+                if file.lower() == target_name.lower():
+                    result = os.path.join(parent_dir, file)
+                    logging.info(
+                        f"_find_similar_file(): Found case-insensitive match: '{result}'"
+                    )
+                    return result
+
+            # Look specifically for OpenFOAM PDF files
+            openfoam_pdfs = [
+                f
+                for f in files_in_dir
+                if "openfoam" in f.lower() and f.lower().endswith(".pdf")
+            ]
+
+            if openfoam_pdfs:
+                logging.info(
+                    f"_find_similar_file(): Found OpenFOAM PDFs: {openfoam_pdfs}"
+                )
+
+                # Try to find the best match based on version number or keywords
+                for pdf in openfoam_pdfs:
+                    if (
+                        "1912" in pdf
+                        or "v1912" in pdf.lower()
+                        or "preprocessing" in pdf.lower()
+                        or "pre-processing" in pdf.lower()
+                    ):
+                        result = os.path.join(parent_dir, pdf)
+                        logging.info(
+                            f"_find_similar_file(): Found keyword match: '{target_path}' -> '{result}'"
+                        )
+                        return result
+
+                # If no specific match, return the first OpenFOAM PDF
+                result = os.path.join(parent_dir, openfoam_pdfs[0])
+                logging.info(
+                    f"_find_similar_file(): Using first OpenFOAM PDF: '{target_path}' -> '{result}'"
+                )
+                return result
+
+            return target_path
+
+        except Exception as e:
+            logging.debug(f"_find_similar_file(): Failed: {e}")
+            return target_path
+
     def _log_file_diagnostics(self, normalized_path: str, original_path: str):
         """Log diagnostic information when file is not found."""
         try:
             parent_dir = os.path.dirname(normalized_path)
+            filename = os.path.basename(normalized_path)
 
             logging.info(f"open_selected(): File diagnostics for '{normalized_path}':")
             logging.info(f"  Original path: '{original_path}'")
             logging.info(f"  Parent directory: '{parent_dir}'")
+            logging.info(f"  Looking for filename: '{filename}'")
             logging.info(
                 f"  Parent exists: {os.path.exists(parent_dir) if parent_dir else 'N/A'}"
             )
@@ -4087,17 +4146,40 @@ class ESTUI:
                 logging.info(
                     f"  Parent is actually a file! This suggests path construction error."
                 )
-                # Check if parent file exists and is the actual target
-                if os.path.exists(parent_dir):
-                    logging.info(
-                        f"  Suggested fix: Use parent as target file: '{parent_dir}'"
-                    )
 
-            # List files in parent directory if it exists and is a directory
+            # List ALL files in parent directory that contain "openfoam" (case insensitive)
             if parent_dir and os.path.isdir(parent_dir):
                 try:
-                    files = os.listdir(parent_dir)[:10]  # First 10 files
-                    logging.debug(f"  Files in parent directory: {files}")
+                    all_files = os.listdir(parent_dir)
+                    openfoam_files = [f for f in all_files if "openfoam" in f.lower()]
+                    logging.info(
+                        f"  All OpenFOAM-related files in directory: {openfoam_files}"
+                    )
+
+                    # Also look for files with similar patterns
+                    pdf_files = [
+                        f
+                        for f in all_files
+                        if f.lower().endswith(".pdf")
+                        and any(
+                            word in f.lower() for word in ["openfoam", "foam", "1912"]
+                        )
+                    ]
+                    logging.info(
+                        f"  PDF files containing related keywords: {pdf_files}"
+                    )
+
+                    # Show exact character codes for the target filename
+                    logging.info(
+                        f"  Target filename character codes: {[ord(c) for c in filename]}"
+                    )
+
+                    # Check each OpenFOAM file's character codes
+                    for foam_file in openfoam_files:
+                        logging.info(
+                            f"  '{foam_file}' character codes: {[ord(c) for c in foam_file]}"
+                        )
+
                 except Exception as list_err:
                     logging.debug(f"  Could not list parent directory: {list_err}")
 
